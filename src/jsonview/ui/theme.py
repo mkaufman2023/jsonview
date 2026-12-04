@@ -133,6 +133,7 @@ class ThemeManager:
         scale = self.root.winfo_fpixels("1i") / 96.0
         style.configure("Treeview", rowheight=f.ui.metrics("linespace") + round(10 * scale), font=f.ui,
                         indent=round(20 * scale))
+        self._fix_tree_indicator(style, scale)
         style.configure("Treeview.Heading", font=f.strong)
         style.configure("Muted.TLabel", foreground=p.muted)
         style.configure("Caption.TLabel", foreground=p.muted, font=f.caption)
@@ -147,6 +148,39 @@ class ThemeManager:
         style.configure("Banner.TButton", background=p.match)  # so rounded corners blend in
         if f.icon is not None:
             style.configure("Icon.Toolbutton", font=f.icon)
+
+    def _fix_tree_indicator(self, style: ttk.Style, scale: float) -> None:
+        """Make the tree's expand arrow point down on open rows under Tk 9.
+
+        sv-ttk picks the arrow image by the ``user1`` (open) and ``user2`` (leaf) states, which the
+        treeview set up to Tk 8.6. Tk 9.0 stopped setting them (TIP 714), so every row got the
+        right-pointing arrow. Tk 9.1 names those states ``open`` and ``leaf``, which an image element
+        can use; 9.0 keeps them private, so there we borrow Tk's own drawn indicator, which reads them.
+        """
+        if sv_ttk is None or tk.TkVersion < 9.0:
+            return
+        name = "JsonView.indicator"  # ends in "indicator", so Tk's click-to-toggle binding still works
+        if name not in style.element_names():  # elements live per theme and can't be redefined
+            images = f"ttk::theme::sv_{'dark' if self._dark else 'light'}::I"
+            try:  # Tk 9.1+: sv-ttk's own chevrons
+                self.root.tk.eval(
+                    f"ttk::style element create {name} image [list ${images}(right)"
+                    f" leaf ${images}(empty) open ${images}(down)] -width 26 -sticky {{}}"
+                )
+            except tk.TclError:  # Tk 9.0: "Invalid state name open"
+                self.root.tk.eval(f"ttk::style element create {name} from default Treeitem.indicator")
+        # only the drawn indicator reads these; same 26 px footprint as sv-ttk's image at 100%
+        style.configure("Treeview", indicatorsize=round(9 * scale),
+                        indicatormargins=f"{round(8 * scale)} 2 {round(9 * scale)} 2")
+
+        def swap(layout):
+            return [
+                (name if element == "Treeitem.indicator" else element,
+                 {k: swap(v) if k == "children" else v for k, v in opts.items()})
+                for element, opts in layout
+            ]
+
+        style.layout("Item", swap(style.layout("Item")))
 
     def set_mode(self, mode: str) -> None:
         self.mode = mode
