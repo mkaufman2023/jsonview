@@ -13,7 +13,7 @@ from ..core.model import (
     DIRECT_LIMIT, Bucket, Entry, Path, Row, bucket_key_ranges, is_container, path_exists,
     plan_children, resolve, root_entry,
 )
-from .theme import Palette
+from .theme import ARROW_CLOSED, ARROW_NONE, ARROW_OPEN, Palette
 
 
 @dataclass
@@ -39,9 +39,10 @@ def autohide(scrollbar: ttk.Scrollbar) -> Callable[[str, str], None]:
 
 
 class JsonTree(ttk.Frame):
-    def __init__(self, master: tk.Misc, *, on_select: Callable[[Row | None], None]) -> None:
+    def __init__(self, master: tk.Misc, *, on_select: Callable[[Row | None], None], arrows: bool = False) -> None:
         super().__init__(master)
         self.on_select = on_select
+        self.arrows = arrows  # draw expand arrows as row images (see ThemeManager._install_tree_arrows)
         scale = self.winfo_fpixels("1i") / 96.0
         self.tv = tv = ttk.Treeview(self, columns=("value", "type"), show="tree headings", selectmode="browse")
         tv.heading("#0", text="Key", anchor="w")
@@ -60,6 +61,7 @@ class JsonTree(ttk.Frame):
         self.rowconfigure(0, weight=1)
         self.columnconfigure(0, weight=1)
         tv.bind("<<TreeviewOpen>>", self._on_open)
+        tv.bind("<<TreeviewClose>>", self._on_close)
         tv.bind("<<TreeviewSelect>>", lambda _e: self.on_select(self.selected_row()))
         self._reset()
 
@@ -119,24 +121,43 @@ class JsonTree(ttk.Frame):
         if isinstance(row, Bucket):
             iid = tv.insert(
                 parent, "end", text=row.label, values=(bucket_label, "range"), tags=("bucket",),
+                **self._arrow_option(ARROW_CLOSED),
             )
             self._add_placeholder(iid)
         else:
             tags: tuple[str, ...] = (f"t_{row.kind}",)
             if row.path in self._match_paths:
                 tags += ("match",)
+            expandable = row.is_container and len(row.value) > 0
             iid = tv.insert(
                 parent, "end", text=fmt.key_label(row.key),
                 values=(fmt.preview(row.value, row.kind), fmt.type_label(row.value, row.kind)),
-                tags=tags,
+                tags=tags, **self._arrow_option(ARROW_CLOSED if expandable else ARROW_NONE),
             )
             self._iid_by_path[row.path] = iid
             if "match" in tags:
                 self._matched_iids.add(iid)
-            if row.is_container and len(row.value) > 0:
+            if expandable:
                 self._add_placeholder(iid)
         self._rows[iid] = row
         return iid
+
+    def _arrow_option(self, image: str) -> dict[str, str]:
+        return {"image": image} if self.arrows else {}
+
+    def _sync_arrow(self, iid: str, is_open: bool | None = None) -> None:
+        """Point the row's arrow the way it really is: down when open, right when closed, none on leaves."""
+        if not self.arrows or not iid or not self.tv.exists(iid):
+            return
+        if not self.tv.get_children(iid):
+            image = ARROW_NONE
+        else:
+            image = ARROW_OPEN if (self.is_open(iid) if is_open is None else is_open) else ARROW_CLOSED
+        self.tv.item(iid, image=image)
+
+    def _set_open(self, iid: str, is_open: bool) -> None:
+        self.tv.item(iid, open=is_open)
+        self._sync_arrow(iid)
 
     def _add_placeholder(self, iid: str) -> None:
         """An invisible child so Tk draws an expand arrow before the real children exist."""
@@ -157,10 +178,17 @@ class JsonTree(ttk.Frame):
             self._insert_children(iid, row.value, row.path)
 
     def _on_open(self, _event=None) -> None:
-        # Tk focuses the item before firing <<TreeviewOpen>>, for both mouse and keyboard.
+        # Tk focuses the item before firing <<TreeviewOpen>>, for both mouse and keyboard,
+        # and sets it open right after the event, so the arrow is drawn for the state to come.
         iid = self.tv.focus()
         if iid:
             self._populate(iid)
+            self._sync_arrow(iid, is_open=True)
+
+    def _on_close(self, _event=None) -> None:
+        iid = self.tv.focus()
+        if iid:
+            self._sync_arrow(iid, is_open=False)
 
     # --- queries ---------------------------------------------------------------
 
@@ -187,10 +215,14 @@ class JsonTree(ttk.Frame):
         self.tv.selection_set(iid)
         self.tv.focus(iid)
         self.tv.see(iid)  # also opens every ancestor
+        parent = self.tv.parent(iid)
+        while parent:
+            self._sync_arrow(parent)
+            parent = self.tv.parent(parent)
 
     def toggle(self, iid: str) -> None:
         self._populate(iid)
-        self.tv.item(iid, open=not self.is_open(iid))
+        self._set_open(iid, not self.is_open(iid))
 
     def reveal(self, path: Path) -> str | None:
         """Create the rows down to ``path`` (through any buckets) and return its item id."""
@@ -236,7 +268,7 @@ class JsonTree(ttk.Frame):
     def _open_ancestors(self, iid: str) -> None:
         parent = self.tv.parent(iid)
         while parent:
-            self.tv.item(parent, open=True)
+            self._set_open(parent, True)
             parent = self.tv.parent(parent)
 
     # --- expand / collapse -----------------------------------------------------
@@ -249,7 +281,7 @@ class JsonTree(ttk.Frame):
             self._populate(current)
             children = self.tv.get_children(current)
             if children:
-                self.tv.item(current, open=True)
+                self._set_open(current, True)
                 stack.extend(children)
 
     def collapse(self, iid: str = "") -> None:
@@ -257,10 +289,10 @@ class JsonTree(ttk.Frame):
         while stack:
             current = stack.pop()
             if current in self._populated:
-                self.tv.item(current, open=False)
+                self._set_open(current, False)
                 stack.extend(self.tv.get_children(current))
         if iid:
-            self.tv.item(iid, open=False)
+            self._set_open(iid, False)
 
     # --- search highlighting -----------------------------------------------------
 
@@ -298,7 +330,7 @@ class JsonTree(ttk.Frame):
                 iid = self.reveal(path)
                 if iid:
                     self._populate(iid)
-                    self.tv.item(iid, open=True)
+                    self._set_open(iid, True)
                     self._open_ancestors(iid)
         if state.selected is not None and path_exists(self.data, state.selected):
             iid = self.reveal(state.selected)
