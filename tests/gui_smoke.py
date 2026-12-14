@@ -28,7 +28,7 @@ SHOTS = os.environ.get("JSONVIEW_SHOTS")  # folder for screenshots (Linux/X11 wi
 root, dnd = A.create_root()
 session = A.Session(root, Settings.load(), dnd)
 w = A.ViewerWindow(root, session, is_main=True)
-w.restore_layout(); root.deiconify()
+w.restore_layout(); w.show_first_time()
 fails = []
 def check(cond, msg):
     print(("PASS " if cond else "FAIL ") + msg)
@@ -324,7 +324,7 @@ def new_session(theme=None):
     r, d = A.create_root()
     sess = A.Session(r, Settings.load(), d, theme=theme)
     win = A.ViewerWindow(r, sess, is_main=True)
-    win.restore_layout(); r.deiconify(); r.update()
+    win.restore_layout(); win.show_first_time(); r.update()
     return r, sess, win
 
 def spin(r, seconds):

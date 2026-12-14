@@ -167,6 +167,7 @@ class ViewerWindow:
         self._menu: Menu | None = None
         self._banner_error: tuple[LoadError, FilePath | None] | None = None
         self._loaded_at = ""
+        self._planned_size: tuple[int, int] | None = None
 
         win.title(APP_NAME)
         scale = win.winfo_fpixels("1i") / 96.0
@@ -1009,7 +1010,7 @@ class ViewerWindow:
         self.settings.show_details = self.details_var.get()
 
     def restore_layout(self) -> None:
-        """Main window only: size, position and the details pane width from last time."""
+        """Main window only: size and position from last time. Call while it's still hidden."""
         s, w = self.settings, self.win
         scale = w.winfo_fpixels("1i") / 96.0
         geometry = s.geometry
@@ -1018,34 +1019,55 @@ class ViewerWindow:
         m = re.fullmatch(r"(\d+)x(\d+)\+(-?\d+)\+(-?\d+)", geometry or "")
         if m and winapi.point_on_screen(w, int(m.group(3)) + 40, int(m.group(4)) + 10):
             w.geometry(geometry)
+            self._planned_size = (int(m.group(1)), int(m.group(2)))
         else:
             width, height = round(1180 * scale), round(760 * scale)
             x = max(0, (w.winfo_screenwidth() - width) // 2)
             y = max(0, (w.winfo_screenheight() - height) // 3)
             w.geometry(f"{width}x{height}+{x}+{y}")
-        if s.maximized:
+            self._planned_size = (width, height)
+
+    def show_first_time(self) -> None:
+        """Main window only: show it laid out, with its document and details pane width already in place.
+
+        Everything is prepared while the window is hidden, so it appears once, complete,
+        instead of being visibly drawn, filled in and rearranged.
+        """
+        w = self.win
+        w.update_idletasks()  # lay everything out while hidden
+        # Place the sash now if the window already has its final size; Tk doesn't always size a
+        # hidden window (it can't know a maximized one), and then the sash waits for the first layout.
+        placed = (not self.settings.maximized and (w.winfo_width(), w.winfo_height()) == self._planned_size
+                  and self._place_sash())
+        if self.settings.maximized:
             try:
                 w.state("zoomed")
             except tk.TclError:
-                pass
+                w.deiconify()
+        else:
+            w.deiconify()
+        if not placed:
+            attempts = 0
 
-        attempts = 0
-
-        def place_sash() -> None:
-            nonlocal attempts
-            if not self.alive:
-                return
-            total = self.panes.winfo_width()
-            if total <= 1:  # not laid out yet (or started minimized): try again, but not forever
+            def retry() -> None:
+                nonlocal attempts
                 attempts += 1
-                if attempts < 50:
-                    self._after(60, place_sash)
-                return
-            if self._details_shown():
-                width = s.details_width or round(total * 0.38)
-                self.panes.sashpos(0, max(round(240 * scale), total - width))
+                if self.alive and not self._place_sash() and attempts < 50:  # not laid out yet, or minimized
+                    self._after(60, retry)
 
-        self._after(80, place_sash)
+            self._after(80, retry)
+        self.theme.style_window(w)
+
+    def _place_sash(self) -> bool:
+        """Give the details pane its width from last time. False if the panes aren't laid out yet."""
+        total = self.panes.winfo_width()
+        if total <= 1:
+            return False
+        if self._details_shown():
+            scale = self.win.winfo_fpixels("1i") / 96.0
+            width = self.settings.details_width or round(total * 0.38)
+            self.panes.sashpos(0, max(round(240 * scale), total - width))
+        return True
 
     def save_layout(self) -> None:
         if not self.is_main or not self.alive:
@@ -1077,6 +1099,7 @@ class ViewerWindow:
             if job:
                 self._cancel(job)
         self._flash_job = self._search_after = self._detail_job = None
+        self.detail.stop()
         if self._apply_palette in self.theme.listeners:
             self.theme.listeners.remove(self._apply_palette)
         if self in self.session.windows:
@@ -1123,17 +1146,15 @@ def create_root() -> tuple[tk.Tk, bool]:
 def run(source: Document | LoadError | str | os.PathLike | None = None, *, theme: str | None = None) -> None:
     settings = Settings.load()
     root, dnd = create_root()
-    root.withdraw()  # stay hidden until themed and sized, so there's no flash of an unstyled window
+    root.withdraw()  # stay hidden until themed, sized and filled, so it appears once, complete
     session = Session(root, settings, dnd, theme=theme)
     window = ViewerWindow(root, session, is_main=True)
     window.restore_layout()
-    root.deiconify()
-    root.update_idletasks()
-    session.theme.style_window(root)
     if isinstance(source, Document):
         window.show_document(source)
     elif isinstance(source, LoadError):
         window.show_error(source)
     elif source is not None:
         window.open_path(source)
+    window.show_first_time()
     root.mainloop()

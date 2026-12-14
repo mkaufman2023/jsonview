@@ -10,10 +10,20 @@ from typing import Any
 
 from ..core import formatting as fmt
 from ..core.model import (
-    DIRECT_LIMIT, Bucket, Entry, Path, Row, bucket_key_ranges, is_container, path_exists,
-    plan_children, resolve, root_entry,
+    DIRECT_LIMIT,
+    Bucket,
+    Entry,
+    Path,
+    Row,
+    bucket_key_ranges,
+    is_container,
+    path_exists,
+    plan_children,
+    resolve,
+    root_entry,
 )
-from .theme import ARROW_CLOSED, ARROW_NONE, ARROW_OPEN, Palette
+from . import winapi
+from .theme import ARROW_CLOSED, ARROW_NONE, ARROW_OPEN, Palette, arrow_image
 
 
 @dataclass
@@ -27,12 +37,17 @@ class TreeState:
 
 def autohide(scrollbar: ttk.Scrollbar) -> Callable[[str, str], None]:
     """A scroll command that hides the scrollbar when everything fits."""
+    shown: list[bool | None] = [None]
 
     def set_(lo: str, hi: str) -> None:
-        if float(lo) <= 0.0 and float(hi) >= 1.0:
-            scrollbar.grid_remove()
-        else:
-            scrollbar.grid()
+        # This runs on every scroll step, so only touch the layout when visibility actually changes.
+        show = not (float(lo) <= 0.0 and float(hi) >= 1.0)
+        if show is not shown[0]:
+            shown[0] = show
+            if show:
+                scrollbar.grid()
+            else:
+                scrollbar.grid_remove()
         scrollbar.set(lo, hi)
 
     return set_
@@ -62,7 +77,11 @@ class JsonTree(ttk.Frame):
         self.columnconfigure(0, weight=1)
         tv.bind("<<TreeviewOpen>>", self._on_open)
         tv.bind("<<TreeviewClose>>", self._on_close)
-        tv.bind("<<TreeviewSelect>>", lambda _e: self.on_select(self.selected_row()))
+        tv.bind("<<TreeviewSelect>>", self._on_select_event)
+        if tv.tk.call("tk", "windowingsystem") != "aqua":  # macOS sends its own kind of wheel deltas
+            tv.bind("<MouseWheel>", self._on_wheel)
+        self._wheel_lines = winapi.wheel_scroll_lines()
+        self._wheel_delta = 0
         self._reset()
 
     # --- state ---------------------------------------------------------------
@@ -76,6 +95,7 @@ class JsonTree(ttk.Frame):
         self._placeholders: set[str] = set()
         self._match_paths: frozenset[Path] = frozenset()
         self._matched_iids: set[str] = set()
+        self._selected_iid: str | None = None  # whose arrow is drawn on the selection color
         self._key_lists: dict[Path, list] = {}  # key order of big objects, so ranges slice cheaply
         self._key_positions: dict[Path, dict[Any, int]] = {}
 
@@ -121,7 +141,7 @@ class JsonTree(ttk.Frame):
         if isinstance(row, Bucket):
             iid = tv.insert(
                 parent, "end", text=row.label, values=(bucket_label, "range"), tags=("bucket",),
-                **self._arrow_option(ARROW_CLOSED),
+                **self._arrow_option(ARROW_CLOSED, ""),
             )
             self._add_placeholder(iid)
         else:
@@ -132,7 +152,8 @@ class JsonTree(ttk.Frame):
             iid = tv.insert(
                 parent, "end", text=fmt.key_label(row.key),
                 values=(fmt.preview(row.value, row.kind), fmt.type_label(row.value, row.kind)),
-                tags=tags, **self._arrow_option(ARROW_CLOSED if expandable else ARROW_NONE),
+                tags=tags, **self._arrow_option(ARROW_CLOSED if expandable else ARROW_NONE,
+                                                "_match" if len(tags) > 1 else ""),
             )
             self._iid_by_path[row.path] = iid
             if "match" in tags:
@@ -142,18 +163,54 @@ class JsonTree(ttk.Frame):
         self._rows[iid] = row
         return iid
 
-    def _arrow_option(self, image: str) -> dict[str, str]:
-        return {"image": image} if self.arrows else {}
+    def _arrow_option(self, shape: str, variant: str) -> dict[str, str]:
+        return {"image": arrow_image(shape, variant)} if self.arrows else {}
 
-    def _sync_arrow(self, iid: str, is_open: bool | None = None) -> None:
+    def _variant(self, iid: str) -> str:
+        """Which row color the arrow is painted on (see theme.ARROW_VARIANTS); the selection wins."""
+        if iid == self._selected_iid:
+            return "_selected"
+        return "_match" if iid in self._matched_iids else ""
+
+    def _sync_arrow(self, iid: str | None, is_open: bool | None = None) -> None:
         """Point the row's arrow the way it really is: down when open, right when closed, none on leaves."""
         if not self.arrows or not iid or not self.tv.exists(iid):
             return
         if not self.tv.get_children(iid):
-            image = ARROW_NONE
+            shape = ARROW_NONE
         else:
-            image = ARROW_OPEN if (self.is_open(iid) if is_open is None else is_open) else ARROW_CLOSED
-        self.tv.item(iid, image=image)
+            shape = ARROW_OPEN if (self.is_open(iid) if is_open is None else is_open) else ARROW_CLOSED
+        self.tv.item(iid, image=arrow_image(shape, self._variant(iid)))
+
+    def _sync_selection(self) -> None:
+        """Repaint the arrows of the rows that just gained or lost the selection color."""
+        new = self.selected_iid()
+        if new != self._selected_iid:
+            old, self._selected_iid = self._selected_iid, new
+            self._sync_arrow(old)
+            self._sync_arrow(new)
+
+    def _on_select_event(self, _event=None) -> None:
+        self._sync_selection()
+        self.on_select(self.selected_row())
+
+    def _on_wheel(self, event) -> str:
+        """Scroll as many rows per wheel notch as Windows is set to (3 by default), not Tk's one.
+
+        Touchpads send fractions of a notch, which add up here instead of being rounded away.
+        """
+        self._wheel_delta += event.delta
+        if self._wheel_lines <= 0:  # Windows' "one screen at a time" setting
+            pages = int(self._wheel_delta / 120)
+            if pages:
+                self._wheel_delta -= pages * 120
+                self.tv.yview_scroll(-pages, "pages")
+            return "break"
+        rows = int(self._wheel_delta * self._wheel_lines / 120)
+        if rows:
+            self._wheel_delta -= rows * 120 / self._wheel_lines
+            self.tv.yview_scroll(-rows, "units")
+        return "break"
 
     def _set_open(self, iid: str, is_open: bool) -> None:
         self.tv.item(iid, open=is_open)
@@ -214,6 +271,7 @@ class JsonTree(ttk.Frame):
     def select(self, iid: str) -> None:
         self.tv.selection_set(iid)
         self.tv.focus(iid)
+        self._sync_selection()
         self.tv.see(iid)  # also opens every ancestor
         parent = self.tv.parent(iid)
         while parent:
@@ -297,11 +355,12 @@ class JsonTree(ttk.Frame):
     # --- search highlighting -----------------------------------------------------
 
     def set_matches(self, paths: Iterable[Path]) -> None:
-        for iid in self._matched_iids:
+        previous, self._matched_iids = self._matched_iids, set()
+        for iid in previous:
             if self.tv.exists(iid):
                 tags = self.tv.item(iid, "tags") or ()
                 self.tv.item(iid, tags=tuple(t for t in tags if t != "match"))
-        self._matched_iids = set()
+                self._sync_arrow(iid)
         self._match_paths = frozenset(paths)
         for path in self._match_paths:
             iid = self._iid_by_path.get(path)
@@ -309,6 +368,7 @@ class JsonTree(ttk.Frame):
                 tags = self.tv.item(iid, "tags") or ()
                 self.tv.item(iid, tags=tuple(tags) + ("match",))
                 self._matched_iids.add(iid)
+                self._sync_arrow(iid)
 
     # --- reload support ------------------------------------------------------------
 
@@ -338,6 +398,7 @@ class JsonTree(ttk.Frame):
                 self._open_ancestors(iid)
                 self.tv.selection_set(iid)
                 self.tv.focus(iid)
+                self._sync_selection()
         self.tv.update_idletasks()
         self.tv.yview_moveto(state.scroll)
 

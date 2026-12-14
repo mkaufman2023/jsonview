@@ -58,6 +58,19 @@ def system_prefers_dark() -> bool:
         return False
 
 
+def wheel_scroll_lines() -> int:
+    """Rows to scroll per mouse wheel notch: Settings > Bluetooth & devices > Mouse. 0 means a page."""
+    if IS_WINDOWS:
+        try:
+            spi_getwheelscrolllines = 0x0068
+            lines = wintypes.UINT(3)
+            if ctypes.windll.user32.SystemParametersInfoW(spi_getwheelscrolllines, 0, ctypes.byref(lines), 0):
+                return 0 if lines.value == 0xFFFFFFFF else min(int(lines.value), 100)
+        except (AttributeError, OSError):
+            pass
+    return 3
+
+
 def _colorref(window: tk.Misc, color: str) -> ctypes.c_int:
     """Any Tk color ("#1c1c1c", "SystemButtonFace", ...) as a Windows COLORREF (0x00BBGGRR)."""
     r, g, b = (c >> 8 for c in window.winfo_rgb(color))
