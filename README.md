@@ -129,10 +129,12 @@ or button in `ui/app.py`.
 python -m pip install -e ".[dev]"
 python -m pytest                 # core logic, under a second
 python tests\gui_smoke.py        # drives the real window for about 30 s
+python tests\perf.py [FILE]      # times startup, scrolling and the details pane
 ```
 
 The smoke test opens windows on screen, exercises every feature, and uses a
-temporary settings folder so it never touches yours.
+temporary settings folder so it never touches yours. The timing script does the
+same, with the sample file and a generated 50,000 item file unless you pass your own.
 
 ## Known limitations
 

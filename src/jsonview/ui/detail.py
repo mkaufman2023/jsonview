@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import time
 import tkinter as tk
 from bisect import bisect_left
 from collections.abc import Callable, Mapping
@@ -18,6 +19,11 @@ from .theme import Palette, ThemeManager
 from .tree import autohide
 
 TEXT_LIMIT = 200_000  # characters rendered; Copy value always gets the full text
+# A big value's first screens show at once; the rest is added in short steps, so arrowing
+# through big objects never waits for 200,000 characters to be formatted and colored.
+FIRST_CHARS = 10_000
+STEP_CHARS = 5_000
+STEP_SECONDS = 0.012
 # Tk's text widget slows to a crawl on extremely long lines, so lines are shortened for display.
 LINE_LIMITS = {"json": 2_000, "string": 10_000, "note": 10_000}
 # Tk 8.6 stores characters outside the Basic Multilingual Plane (emoji) as two positions.
@@ -47,6 +53,11 @@ class DetailPane(ttk.Frame):
         self.on_open_embedded = on_open_embedded
         self._row: Row | None = None
         self._embedded: Any = None
+        self._mode = "note"
+        self._colors = {"json": "", "string": "", "note": ""}  # text color per mode, set by apply_palette
+        self._shortened = False
+        self._fill_job: str | None = None
+        self._fill_token = 0
 
         header = ttk.Frame(self, padding=(12, 10, 12, 6))
         header.grid(row=0, column=0, columnspan=2, sticky="ew")
@@ -82,6 +93,7 @@ class DetailPane(ttk.Frame):
     # --- content ---------------------------------------------------------------
 
     def show(self, row: Row | None, data: Any = None) -> None:
+        self._stop_filling()
         self._row = row
         self._embedded = None
         self.link_button.grid_remove()
@@ -120,10 +132,60 @@ class DetailPane(ttk.Frame):
         self._show_json(subset)
 
     def _show_json(self, value: Any) -> None:
+        stream = fmt.JsonStream(value, TEXT_LIMIT)
+        try:
+            first = stream.read(FIRST_CHARS)
+        except RecursionError:
+            self._too_deep()
+            return
+        except (TypeError, ValueError):  # keys JSON can't represent: to_json_limited falls back to pprint
+            self._show_fallback(value)
+            return
+        self._begin_text("json")
+        self._append_text(first)
+        if stream.done:
+            self._finish_text(stream.truncated)
+        else:
+            self._fill_job = self.after_idle(self._fill, self._fill_token, stream, value)
+
+    def _fill(self, token: int, stream: fmt.JsonStream, value: Any) -> None:
+        """Add the next part of a big value, for a few milliseconds at a time."""
+        self._fill_job = None
+        if token != self._fill_token or not self.winfo_exists():
+            return
+        deadline = time.perf_counter() + STEP_SECONDS
+        try:
+            while not stream.done and time.perf_counter() < deadline:
+                self._append_text(stream.read(STEP_CHARS))
+        except RecursionError:
+            self._too_deep()
+            return
+        except (TypeError, ValueError):
+            self._show_fallback(value)
+            return
+        if stream.done:
+            self._finish_text(stream.truncated)
+        else:
+            self._fill_job = self.after(1, self._fill, token, stream, value)
+
+    def stop(self) -> None:
+        """Stop adding to a big value in the background (the window is closing)."""
+        self._stop_filling()
+
+    def _stop_filling(self) -> None:
+        self._fill_token += 1
+        if self._fill_job is not None:
+            self.after_cancel(self._fill_job)
+            self._fill_job = None
+
+    def _too_deep(self) -> None:
+        self._set_text("This value is nested too deeply to show here. Expand it in the tree instead.", mode="note")
+
+    def _show_fallback(self, value: Any) -> None:
         try:
             text, truncated = fmt.to_json_limited(value, TEXT_LIMIT)
         except RecursionError:
-            self._set_text("This value is nested too deeply to show here. Expand it in the tree instead.", mode="note")
+            self._too_deep()
             return
         self._set_text(text, mode="json", truncated=truncated)
 
@@ -140,27 +202,54 @@ class DetailPane(ttk.Frame):
         return ("\n".join(lines), True) if shortened else (content, False)
 
     def _set_text(self, content: str, *, mode: str, truncated: bool = False) -> None:
+        self._stop_filling()
+        self._begin_text(mode)
+        self._append_text(content)
+        self._finish_text(truncated)
+
+    def _begin_text(self, mode: str) -> None:
         t = self.text
-        content, shortened = self._shorten_lines(content, LINE_LIMITS[mode])
+        self._mode = mode
+        self._shortened = False
         t.configure(state="normal", wrap="none" if mode == "json" else "word")
+        if self._colors[mode]:
+            t.configure(foreground=self._colors[mode])
         t.delete("1.0", "end")
-        t.insert("1.0", content, ("note",) if mode == "note" else ())
-        if mode == "json":
-            self._highlight(content)
-        notes = []
-        if shortened:
-            notes.append("Very long lines are shortened here.")
-        if truncated:
-            notes.append(f"Showing the first {TEXT_LIMIT:,} characters.")
-        if notes:
-            t.insert("end", "\n\n" + " ".join(notes) + " Copy value copies all of it.", ("note",))
         t.configure(state="disabled")
         t.yview_moveto(0)
         t.xview_moveto(0)
 
-    def _highlight(self, content: str) -> None:
-        ranges: dict[str, list[str]] = {k: [] for k in ("key", "string", "number", "boolean", "null", "punct")}
-        for lineno, line in enumerate(content.split("\n"), start=1):
+    def _append_text(self, content: str) -> None:
+        """Add text at the end; pieces of JSON start on a new line (see JsonStream)."""
+        if not content:
+            return
+        t = self.text
+        content, shortened = self._shorten_lines(content, LINE_LIMITS[self._mode])
+        self._shortened = self._shortened or shortened
+        first_line = int(t.index("end-1c").split(".")[0])
+        t.configure(state="normal")
+        t.insert("end-1c", content, ("note",) if self._mode == "note" else ())
+        if self._mode == "json":
+            self._highlight(content, first_line)
+        t.configure(state="disabled")
+
+    def _finish_text(self, truncated: bool) -> None:
+        notes = []
+        if self._shortened:
+            notes.append("Very long lines are shortened here.")
+        if truncated:
+            notes.append(f"Showing the first {TEXT_LIMIT:,} characters.")
+        if notes:
+            t = self.text
+            t.configure(state="normal")
+            t.insert("end", "\n\n" + " ".join(notes) + " Copy value copies all of it.", ("note",))
+            t.configure(state="disabled")
+
+    def _highlight(self, content: str, first_line: int = 1) -> None:
+        # Every tagged range makes the text slower to replace later, so punctuation (the most
+        # common token) isn't tagged: in JSON mode the pane's own text color is the punctuation color.
+        ranges: dict[str, list[str]] = {k: [] for k in ("key", "string", "number", "boolean", "null")}
+        for lineno, line in enumerate(content.split("\n"), start=first_line):
             astral = [m.start() for m in _ASTRAL.finditer(line)] if _ASTRAL else []
 
             def col(i: int) -> str:  # a Python string index as a Tk text index
@@ -170,11 +259,8 @@ class DetailPane(ttk.Frame):
                 if m.group("str") is not None:
                     tag = "key" if m.group("colon") else "string"
                     ranges[tag] += (col(m.start("str")), col(m.end("str")))
-                    if m.group("colon"):
-                        ranges["punct"] += (col(m.end("str")), col(m.end()))
-                else:
-                    tag = m.lastgroup or "punct"
-                    ranges[tag] += (col(m.start()), col(m.end()))
+                elif m.lastgroup != "punct":  # punctuation is the pane's own text color in JSON mode
+                    ranges[m.lastgroup] += (col(m.start()), col(m.end()))
         for tag, idx in ranges.items():
             for i in range(0, len(idx), 2000):  # Tcl copes with long arg lists, but keep calls modest
                 self.text.tag_add(tag, *idx[i : i + 2000])
@@ -207,8 +293,9 @@ class DetailPane(ttk.Frame):
 
     def apply_palette(self, p: Palette) -> None:
         f = self.theme.fonts
+        self._colors = {"json": p.muted, "string": p.text, "note": p.text}
         self.text.configure(
-            background=p.field, foreground=p.text, insertbackground=p.text,
+            background=p.field, foreground=self._colors[self._mode], insertbackground=p.text,
             selectbackground=p.accent, selectforeground=p.field, inactiveselectbackground=p.muted,
         )
         self.text.tag_configure("key", foreground=p.text)
@@ -216,6 +303,5 @@ class DetailPane(ttk.Frame):
         self.text.tag_configure("number", foreground=p.number)
         self.text.tag_configure("boolean", foreground=p.boolean)
         self.text.tag_configure("null", foreground=p.null)
-        self.text.tag_configure("punct", foreground=p.muted)
         self.text.tag_configure("note", foreground=p.muted, font=f.ui)
         self.text.tag_raise("sel")
