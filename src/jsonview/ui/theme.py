@@ -18,6 +18,12 @@ except ImportError:  # still works, just with the stock look
 MONO_FAMILIES = ("Cascadia Mono", "Cascadia Code", "Consolas", "DejaVu Sans Mono", "Courier New")
 ICON_FAMILIES = ("Segoe Fluent Icons", "Segoe MDL2 Assets")
 
+# Images for the tree's expand arrows. JsonTree gives every row one of them as its -image.
+ARROW_CLOSED = "jsonview_arrow_closed"
+ARROW_OPEN = "jsonview_arrow_open"
+ARROW_NONE = "jsonview_arrow_none"  # leaves: keeps the text lined up with its siblings
+_ARROW_SIZE = (26, 10)  # sv-ttk's indicator is 26 px wide; its arrows are 5x10 and 10x5
+
 
 @dataclass(frozen=True, slots=True)
 class Palette:
@@ -99,6 +105,8 @@ class ThemeManager:
         self.mode = mode if mode in ("system", "light", "dark") else "system"
         self.listeners: list[Callable[[Palette], None]] = []
         self._stopped = False
+        self.arrows = sv_ttk is not None  # rows get an arrow image (see _install_tree_arrows)
+        self._arrow_images: dict[str, tk.PhotoImage] = {}
         self._dark = self._resolve_dark()
         self._set_ttk_theme()
         _scale_pixel_fonts(root)
@@ -133,7 +141,7 @@ class ThemeManager:
         scale = self.root.winfo_fpixels("1i") / 96.0
         style.configure("Treeview", rowheight=f.ui.metrics("linespace") + round(10 * scale), font=f.ui,
                         indent=round(20 * scale))
-        self._fix_tree_indicator(style, scale)
+        self._install_tree_arrows(style)
         style.configure("Treeview.Heading", font=f.strong)
         style.configure("Muted.TLabel", foreground=p.muted)
         style.configure("Caption.TLabel", foreground=p.muted, font=f.caption)
@@ -149,35 +157,40 @@ class ThemeManager:
         if f.icon is not None:
             style.configure("Icon.Toolbutton", font=f.icon)
 
-    def _fix_tree_indicator(self, style: ttk.Style, scale: float) -> None:
-        """Make the tree's expand arrow point down on open rows under Tk 9.
+    def _install_tree_arrows(self, style: ttk.Style) -> None:
+        """Draw the tree's expand arrows from item images that the tree sets itself.
 
-        sv-ttk picks the arrow image by the ``user1`` (open) and ``user2`` (leaf) states, which the
-        treeview set up to Tk 8.6. Tk 9.0 stopped setting them (TIP 714), so every row got the
-        right-pointing arrow. Tk 9.1 names those states ``open`` and ``leaf``, which an image element
-        can use; 9.0 keeps them private, so there we borrow Tk's own drawn indicator, which reads them.
+        sv-ttk's arrow is an image element keyed on the ``user1`` (open) and ``user2`` (leaf) states,
+        and Tk doesn't reliably report those per item: Tk 9 dropped them (TIP 714), and on some Windows
+        Tk 8.6 builds (Python 3.13's 8.6.15) ``user1`` never shows up on open rows. Either way every
+        arrow points right. So the item layout swaps sv-ttk's indicator for a plain image element
+        that shows the row's own ``-image``, which JsonTree keeps in step with the open state.
         """
-        if sv_ttk is None or tk.TkVersion < 9.0:
+        if not self.arrows:
             return
-        name = "JsonView.indicator"  # ends in "indicator", so Tk's click-to-toggle binding still works
-        if name not in style.element_names():  # elements live per theme and can't be redefined
-            images = f"ttk::theme::sv_{'dark' if self._dark else 'light'}::I"
-            try:  # Tk 9.1+: sv-ttk's own chevrons
-                self.root.tk.eval(
-                    f"ttk::style element create {name} image [list ${images}(right)"
-                    f" leaf ${images}(empty) open ${images}(down)] -width 26 -sticky {{}}"
-                )
-            except tk.TclError:  # Tk 9.0: "Invalid state name open"
-                self.root.tk.eval(f"ttk::style element create {name} from default Treeitem.indicator")
-        # only the drawn indicator reads these; same 26 px footprint as sv-ttk's image at 100%
-        style.configure("Treeview", indicatorsize=round(9 * scale),
-                        indicatormargins=f"{round(8 * scale)} 2 {round(9 * scale)} 2")
+        sprites = f"ttk::theme::sv_{'dark' if self._dark else 'light'}::I"
+        call = self.root.tk.call
+        for name, sprite in ((ARROW_CLOSED, "right"), (ARROW_OPEN, "down"), (ARROW_NONE, None)):
+            image = self._arrow_images.get(name)
+            if image is None:
+                image = self._arrow_images[name] = tk.PhotoImage(
+                    master=self.root, name=name, width=_ARROW_SIZE[0], height=_ARROW_SIZE[1])
+            image.blank()
+            if sprite:  # same images sv-ttk uses, centered like its 26 px wide indicator
+                src = self.root.tk.globalgetvar(f"{sprites}({sprite})")
+                w, h = int(call("image", "width", src)), int(call("image", "height", src))
+                call(name, "copy", src, "-to", (_ARROW_SIZE[0] - w) // 2, (_ARROW_SIZE[1] - h) // 2)
+
+        element = "JsonView.indicator"  # ends in "indicator", so Tk's click-to-toggle binding still works
+        if element not in style.element_names():  # elements live per theme and can't be redefined
+            self.root.tk.eval(f"ttk::style element create {element} from default image")
 
         def swap(layout):
             return [
-                (name if element == "Treeitem.indicator" else element,
+                (element if name == "Treeitem.indicator" else name,
                  {k: swap(v) if k == "children" else v for k, v in opts.items()})
-                for element, opts in layout
+                for name, opts in layout
+                if name != "Treeitem.image"  # the row image is the arrow now, so don't draw it twice
             ]
 
         style.layout("Item", swap(style.layout("Item")))

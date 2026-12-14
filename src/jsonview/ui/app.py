@@ -327,7 +327,7 @@ class ViewerWindow:
         self.banner.grid_remove()
 
         self.panes = ttk.Panedwindow(self.body, orient="horizontal")
-        self.tree = JsonTree(self.panes, on_select=self._on_select)
+        self.tree = JsonTree(self.panes, on_select=self._on_select, arrows=self.theme.arrows)
         self.detail = DetailPane(self.panes, self.theme, on_open_url=webbrowser.open,
                                  on_open_embedded=self._open_embedded)
         self.panes.add(self.tree, weight=3)
